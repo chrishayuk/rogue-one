@@ -1,8 +1,9 @@
 # Rogue-1 Chain-of-Thought Trace Format Specification
 
-> **Version:** 1.1  
-> **Status:** Draft  
-> **Author:** Chris Hay  
+> **Version:** 1.2
+> **Status:** Draft
+> **Author:** Chris Hay
+> **Updated:** 2025-01-25
 
 ---
 
@@ -18,10 +19,15 @@ The model outputs symbolic traces with variable references. External solvers exe
 
 ### Key Results
 
-| Approach | GSM-8K Accuracy | Verifiable |
-|----------|-----------------|------------|
-| Model computes results | 14.5% (plateau) | No |
-| Model outputs structure, solver computes | **100%** | Yes |
+| Approach | Synthetic Accuracy | GSM-8K Coverage |
+|----------|-------------------|-----------------|
+| Model computes results | 14.5% (plateau) | — |
+| Model outputs structure, solver computes | **100%** | 20% (2/10 gaps closed) |
+
+**Run 7 Results** (TinyLlama 1.1B, 500 examples):
+- 100% SFT accuracy (single epoch)
+- 100% parse rate
+- Expert composition working (2-expert chains)
 
 ### System Architecture
 
@@ -44,11 +50,13 @@ The hidden activation layer IS the router. CoT training creates geometry that th
 1. [Architecture Overview](#1-architecture-overview)
 2. [Format Overview](#2-format-overview)
 3. [Core Structure](#3-core-structure)
-4. [Expert Types](#4-expert-types)
-5. [Operation Reference](#5-operation-reference)
-6. [Verification Protocol](#6-verification-protocol)
-7. [Training Protocol](#7-training-protocol)
-8. [Implementation Guide](#8-implementation-guide)
+4. [Expert Types (Implemented)](#4-expert-types-implemented)
+5. [Expert Composition](#5-expert-composition)
+6. [Operation Reference](#6-operation-reference)
+7. [Verification Protocol](#7-verification-protocol)
+8. [Training Protocol](#8-training-protocol)
+9. [GSM-8K Coverage](#9-gsm-8k-coverage)
+10. [Future Expert Types](#10-future-expert-types)
 
 ---
 
@@ -125,117 +133,69 @@ The hidden activation layer IS the router. CoT training creates hidden state geo
 
 This is the same routing mechanism that MoE models use internally—but extended to include virtual (external) experts alongside neural experts.
 
-### 1.3 How CoT Training Creates the Routing Signal
-
-When we train the model on CoT traces:
-
-```yaml
-expert: entity_track
-trace:
-  - {init: eggs, value: 16}
-  - {consume: {entity: eggs, amount: 3}}
-  - {query: eggs}
-```
-
-The model learns to produce hidden state geometry that signals "this needs a virtual expert." The router reads this geometry and intercepts before neural computation happens.
-
-| What the model learns | What the router sees |
-|----------------------|---------------------|
-| "This is an entity tracking problem" | Hidden state clusters in "entity_track" region |
-| "This needs arithmetic" | Hidden state signals "virtual expert" |
-| "This is creative writing" | Hidden state signals "neural expert" |
-
-**CoT is the training signal that shapes hidden state geometry. The hidden activation layer reads that geometry to route.**
-
-### 1.4 The Routing Decision
-
-```python
-class HiddenActivationRouter:
-    """Routes based on hidden state geometry."""
-    
-    def __init__(self, virtual_expert_directions: dict[str, np.ndarray]):
-        # Learned directions for each virtual expert type
-        self.directions = virtual_expert_directions
-        self.thresholds = {}
-    
-    def route(self, hidden_state: np.ndarray) -> tuple[str, bool]:
-        """
-        Returns (expert_name, is_virtual).
-        
-        If is_virtual=True → route to chuk-virtual-experts
-        If is_virtual=False → continue with neural MoE/dense
-        """
-        for expert_name, direction in self.directions.items():
-            score = hidden_state @ direction
-            if score > self.thresholds[expert_name]:
-                return expert_name, True  # Virtual expert
-        
-        return "neural", False  # Continue with model
-```
-
-### 1.5 Integration Points
-
-| Component | Repository | Role |
-|-----------|------------|------|
-| **Model + Router** | `chuk-mlx` (Lazarus) | Trained model with hidden activation routing |
-| **Virtual Experts** | `chuk-virtual-experts` | External experts called when router signals virtual |
-| **CoT Format** | (this spec) | Training format that creates routing geometry |
-
-The router lives inside the model forward pass. When it detects a virtual expert signal, it calls out to chuk-virtual-experts. Otherwise, computation continues normally through neural experts.
-
-### 1.6 Why This Works
-
-The hidden activation layer already makes routing decisions in MoE models—which of 8/64/etc neural experts to use. We're extending this:
-
-| Standard MoE | Rogue-1 |
-|--------------|---------|
-| Route to neural expert 1-8 | Route to neural expert 1-8 |
-| | **OR** route to virtual expert (math, csp, time, etc.) |
-
-The virtual experts are just additional routing targets. CoT training teaches the model when to signal for them.
-
 ---
 
 ## 2. Format Overview
 
-### 2.1 Basic Structure
+### 2.1 Basic Structure (Single Expert)
 
-Every trace follows this YAML structure:
+Every trace follows this YAML structure with `op` discriminator:
 
 ```yaml
 expert: <expert_type>
 trace:
-  - {operation_1}
-  - {operation_2}
-  - ...
-  - {query: <target_variable>}
+- {op: init, var: x, value: 10}
+- {op: compute, compute_op: mul, args: [x, y], var: result}
+- {op: query, var: result}
 ```
 
-### 2.2 Design Principles
+### 2.2 Composed Structure (Multi-Expert)
+
+For problems requiring multiple experts:
+
+```yaml
+- expert: percentage
+  trace:
+  - {op: init, var: price, value: 80}
+  - {op: init, var: rate, value: 20}
+  - {op: percent_off, base: price, rate: rate, var: result}
+  - {op: query, var: result}
+- expert: arithmetic
+  trace:
+  - {op: init, var: prev, source: prev.result}
+  - {op: init, var: factor, value: 10}
+  - {op: compute, compute_op: add, args: [prev, factor], var: result}
+  - {op: query, var: result}
+```
+
+**Format detection**: `yaml.safe_load()` returns list → composed. Returns dict → single-expert.
+
+### 2.3 Design Principles
 
 | Principle | Description |
 |-----------|-------------|
+| **`op` discriminator** | Every step has `op` field for Pydantic union validation |
 | **Symbolic references** | Operations reference variable names, not computed values |
 | **Explicit state** | Every value has a named variable in the state dictionary |
-| **Query-driven** | The trace specifies what to return via `{query: var}` |
+| **Query-driven** | The trace specifies what to return via `{op: query, var: x}` |
 | **Solver-executed** | All computation happens in the verifier/solver |
-| **Verifiable** | Traces can be replayed deterministically |
+| **Consistent flow style** | All trace steps use YAML flow style `{...}` |
 
-### 2.3 What the Model Learns
+### 2.4 What the Model Learns
 
 - Expert classification (question → expert type)
 - Entity/variable extraction (numbers and names from questions)
 - Operation selection ("gives" → transfer, "times" → mul)
 - Variable wiring (which variables feed into which operations)
 - Query specification (what the question asks for)
+- **Decomposition** (when to split into multiple sub-traces)
 
-### 2.4 What the Model Does NOT Learn
+### 2.5 What the Model Does NOT Learn
 
 - Arithmetic (add, subtract, multiply, divide)
 - State tracking (current value of variables)
 - Search algorithms
 - Constraint solving
-- Database execution
 
 ---
 
@@ -247,974 +207,550 @@ trace:
 expert: <type>
 ```
 
-The expert type determines which solver processes the trace. Valid types:
+**Implemented expert types:**
 
-| Category | Expert Types |
-|----------|--------------|
-| Math | `arithmetic`, `entity_track`, `percentage`, `rate_equation`, `comparison` |
-| Constraint | `csp`, `sat`, `smt` |
-| Search | `mcts`, `astar`, `minimax` |
-| Logic | `prolog`, `theorem` |
-| Data | `sql`, `graph` |
-| Code | `code`, `lsp` |
-| Domain | `time`, `physics`, `bayesian`, `units` |
+| Expert | Status | Description |
+|--------|--------|-------------|
+| `arithmetic` | ✅ | Multi-step computation chains |
+| `entity_track` | ✅ | Quantities moving between entities |
+| `rate_equation` | ✅ | Rate × time = quantity |
+| `comparison` | ✅ | Compare quantities, compute differences |
+| `percentage` | ✅ | Percent off/increase/of operations |
 
 ### 3.2 Trace Array
 
 ```yaml
 trace:
-  - {step_1}
-  - {step_2}
-  - ...
+- {op: step_type, ...}
+- {op: step_type, ...}
 ```
 
-The trace is an ordered list of operations. Each operation is a single-key dictionary specifying the operation type and its parameters.
+The trace is an ordered list of operations. Each operation is a dictionary with `op` as the discriminator field.
 
 ### 3.3 Query Termination
 
 Every trace ends with a query specifying what to return:
 
 ```yaml
-- {query: <variable_name>}
+- {op: query, var: result}
 ```
 
 The solver returns the value of this variable from its final state.
 
 ---
 
-## 4. Expert Types
+## 4. Expert Types (Implemented)
 
 ### 4.1 Arithmetic
 
 **Purpose:** Chain arithmetic operations on named variables.
 
-**Solver:** Direct computation.
+**Structure:** `init+, compute+, query` (variable length)
 
 ```yaml
 expert: arithmetic
 trace:
-  - {init: price, value: 100}
-  - {init: tax_rate, value: 0.08}
-  - {init: shipping, value: 5}
-  - {compute: {op: mul, args: [price, tax_rate], var: tax}}
-  - {compute: {op: add, args: [price, tax], var: subtotal}}
-  - {compute: {op: add, args: [subtotal, shipping], var: total}}
-  - {query: total}
+- {op: init, var: price, value: 100}
+- {op: init, var: tax, value: 8}
+- {op: init, var: shipping, value: 5}
+- {op: compute, compute_op: add, args: [price, tax], var: with_tax}
+- {op: compute, compute_op: add, args: [with_tax, shipping], var: total}
+- {op: query, var: total}
 ```
 
-**Example Question:** "A shirt costs $100. Tax is 8%. Shipping is $5. What's the total?"
+**Patterns (6):**
+- price_chain: price + tax + shipping
+- subtract_chain: start - expense1 - expense2 - expense3
+- multiply_add: count × price + extra
+- divide_multiply: total ÷ people × multiplier
+- work_rate: rate × time ÷ workers
+- combined_rate: (rate1 + rate2) × time
 
 ---
 
 ### 4.2 Entity Tracking
 
-**Purpose:** Track quantities moving between entities (classic GSM-8K pattern).
+**Purpose:** Track quantities moving between entities.
 
-**Solver:** State dictionary with transfer/consume/add operations.
+**Structure:** Variable length with domain operations.
 
 ```yaml
 expert: entity_track
 trace:
-  - {init: alice.marbles, value: 20}
-  - {init: bob.marbles, value: 5}
-  - {transfer: {from: alice.marbles, to: bob.marbles, amount: 8}}
-  - {consume: {entity: alice.marbles, amount: 3}}
-  - {add: {entity: bob.marbles, amount: 2}}
-  - {query: alice.marbles}
+- {op: init, var: alice.marbles, value: 20}
+- {op: transfer, from: alice.marbles, to: bob.marbles, amount: 8}
+- {op: consume, entity: alice.marbles, amount: 3}
+- {op: add_entity, entity: alice.marbles, amount: 5}
+- {op: query, var: alice.marbles}
 ```
 
-**Example Question:** "Alice has 20 marbles. She gives 8 to Bob, then loses 3. How many does Alice have?"
+**Operations:**
+- `transfer`: Move quantity between entities
+- `consume`: Remove from entity
+- `add_entity`: Add to entity
+
+**Patterns (5):**
+- consume_only: A has X, eats Y, eats Z
+- transfer_basic: A has X, gives Y to B
+- add_and_consume: A has X, finds Y, loses Z
+- multi_transfer: A and B start with X, Y, A gives Z to B
+- chain_operations: Multiple operations in sequence
 
 ---
 
-### 4.3 Percentage
+### 4.3 Rate Equation
 
-**Purpose:** Percent off, increase, tip calculations.
+**Purpose:** Simple rate × time = quantity problems.
 
-**Solver:** Percentage arithmetic.
-
-```yaml
-expert: percentage
-trace:
-  - {init: price, value: 80}
-  - {init: discount_rate, value: 25}
-  - {percent_off: {base: price, rate: discount_rate, var: sale_price}}
-  - {query: sale_price}
-```
-
-**Example Question:** "A jacket costs $80. It's 25% off. What's the sale price?"
-
-**Variant - Percent Increase:**
-
-```yaml
-expert: percentage
-trace:
-  - {init: salary, value: 50000}
-  - {init: raise_rate, value: 10}
-  - {percent_increase: {base: salary, rate: raise_rate, var: new_salary}}
-  - {query: new_salary}
-```
-
----
-
-### 4.4 Rate Equation
-
-**Purpose:** Rate × time = quantity problems.
-
-**Solver:** Formula application.
+**Structure:** Fixed 4-step (all patterns identical)
 
 ```yaml
 expert: rate_equation
 trace:
-  - {init: rate, value: 60}
-  - {init: time, value: 2.5}
-  - {formula: "distance = rate × time"}
-  - {compute: {op: mul, args: [rate, time], var: distance}}
-  - {query: distance}
+- {op: init, var: rate, value: 60}
+- {op: init, var: time, value: 5}
+- {op: compute, compute_op: mul, args: [rate, time], var: quantity}
+- {op: query, var: quantity}
 ```
 
-**Example Question:** "A car travels at 60 km/h. How far does it go in 2.5 hours?"
+**Patterns (4, all identical structure):**
+- rate_time_quantity
+- distance_speed_time
+- consumption_rate
+- earning_rate
 
 ---
 
-### 4.5 Comparison
+### 4.4 Comparison
 
 **Purpose:** Compare quantities, compute differences.
 
-**Solver:** Arithmetic with comparison operations.
+**Structure:** Fixed 5-step with hybrid variable naming.
 
 ```yaml
 expert: comparison
 trace:
-  - {init: bob.stickers, value: 12}
-  - {init: multiplier, value: 3}
-  - {compute: {op: mul, args: [bob.stickers, multiplier], var: alice.stickers}}
-  - {compute: {op: sub, args: [alice.stickers, bob.stickers], var: difference}}
-  - {query: difference}
+- {op: init, var: bob.cards, value: 16}
+- {op: init, var: factor, value: 3}
+- {op: compute, compute_op: mul, args: [bob.cards, factor], var: step1}
+- {op: compute, compute_op: sub, args: [step1, bob.cards], var: result}
+- {op: query, var: result}
 ```
 
-**Example Question:** "Alice has 3 times as many stickers as Bob. Bob has 12. How many more does Alice have?"
+**Variable naming:**
+- First init: entity-anchored (`bob.cards`, `alice.stickers`)
+- Second init: fixed scaffolding (`factor`)
+- Computes: fixed scaffolding (`step1`, `result`)
+- Query: always `result`
+
+**Patterns (4):**
+- times_more: A has N× as many as B, how many more?
+- sum_and_difference: A and B have X together, A has Y more
+- more_less: A has Y more than B, how many together?
+- half_as_many: A has half as many as B, how many more does B have?
 
 ---
 
-### 4.6 CSP (Constraint Satisfaction)
+### 4.5 Percentage
 
-**Purpose:** Scheduling, allocation, constraint problems.
+**Purpose:** Percent operations with domain-specific ops.
 
-**Solver:** OR-Tools or similar constraint solver.
-
-```yaml
-expert: csp
-trace:
-  - {task: {id: meeting_a, duration: 2, unit: hours}}
-  - {task: {id: meeting_b, duration: 1, unit: hours}}
-  - {task: {id: lunch, duration: 1, unit: hours}}
-  - {constraint: {type: no_overlap, tasks: [meeting_a, meeting_b, lunch]}}
-  - {constraint: {type: before, first: lunch, second: meeting_b}}
-  - {constraint: {type: start_after, task: meeting_a, time: "09:00"}}
-  - {constraint: {type: end_before, task: meeting_b, time: "17:00"}}
-  - {objective: minimize_makespan}
-  - {query: schedule}
-```
-
-**Example Question:** "Schedule three meetings: A (2hr), B (1hr), lunch (1hr). No overlaps. Lunch before B. Start after 9am."
-
-**Allocation Variant:**
+**Structure:** Fixed 4-step
 
 ```yaml
-expert: csp
+expert: percentage
 trace:
-  - {variable: {name: alice, domain: [0, 100]}}
-  - {variable: {name: bob, domain: [0, 100]}}
-  - {variable: {name: carol, domain: [0, 100]}}
-  - {constraint: {type: sum_equals, vars: [alice, bob, carol], value: 100}}
-  - {constraint: {type: equals, expr: "alice = 2 * bob"}}
-  - {constraint: {type: equals, expr: "carol = 20"}}
-  - {query: solution}
+- {op: init, var: price, value: 80}
+- {op: init, var: rate, value: 25}
+- {op: percent_off, base: price, rate: rate, var: result}
+- {op: query, var: result}
 ```
+
+**Domain operations:**
+- `percent_off`: base × (1 - rate/100)
+- `percent_increase`: base × (1 + rate/100)
+- `percent_of`: base × rate/100
+
+**Patterns (4):**
+- percent_off: X% off a price
+- percent_increase: X% increase
+- tip_calculation: What is X% of Y?
+- simple_percent: What is X% of Y?
 
 ---
 
-### 4.7 SAT (Boolean Satisfiability)
+## 5. Expert Composition
 
-**Purpose:** Boolean logic, satisfiability checking.
+### 5.1 Format
 
-**Solver:** PySAT or Z3.
+Composed traces are YAML lists where each item is a sub-trace:
 
 ```yaml
-expert: sat
-trace:
-  - {var: {name: A, type: bool}}
-  - {var: {name: B, type: bool}}
-  - {var: {name: C, type: bool}}
-  - {clause: [A, B]}           # A ∨ B
-  - {clause: [-A, C]}          # ¬A ∨ C  
-  - {clause: [-B, -C]}         # ¬B ∨ ¬C
-  - {query: satisfiable}
+- expert: percentage
+  trace:
+  - {op: init, var: price, value: 80}
+  - {op: init, var: rate, value: 20}
+  - {op: percent_off, base: price, rate: rate, var: result}
+  - {op: query, var: result}
+- expert: arithmetic
+  trace:
+  - {op: init, var: prev, source: prev.result}
+  - {op: init, var: factor, value: 10}
+  - {op: compute, compute_op: add, args: [prev, factor], var: result}
+  - {op: query, var: result}
 ```
 
-**Example Question:** "Is there an assignment where: A or B is true, if A then C, and B and C are not both true?"
+### 5.2 Wiring
 
-**CNF Notation:**
-- Positive literal: `A` means A is true
-- Negative literal: `-A` means A is false (¬A)
-- Clause: `[A, -B, C]` means A ∨ ¬B ∨ C
+The `source: prev.result` field in InitStep pipes the previous sub-trace's query result:
+
+```yaml
+- {op: init, var: prev, source: prev.result}
+```
+
+### 5.3 Implemented Composition Patterns (4)
+
+| Pattern | First Expert | Second Expert | Example |
+|---------|--------------|---------------|---------|
+| percent_off_plus_extra | percentage (percent_off) | arithmetic (add) | "$80 shirt, 20% off, +$10 shipping" |
+| percent_increase_minus_cost | percentage (percent_increase) | arithmetic (sub) | "$100 stock +25%, how much gain?" |
+| percent_of_then_multiply | percentage (percent_of) | arithmetic (mul) | "25% of $80 per unit, buy 3" |
+| rate_then_subtract | rate_equation (mul) | arithmetic (sub) | "10/hour × 5 hours, 3 defective" |
+
+### 5.4 Structural Consistency
+
+All composition patterns follow identical structure:
+- First sub-trace: 4 steps (percentage or rate_equation)
+- Second sub-trace: 4 steps (arithmetic with scaffolding vars)
+
+**Second sub-trace always uses:**
+- `prev` for source value
+- `factor` for second init
+- `result` for output
 
 ---
 
-### 4.8 SMT (Satisfiability Modulo Theories)
+## 6. Operation Reference
 
-**Purpose:** Richer constraints over integers, reals, arrays.
-
-**Solver:** Z3.
-
-```yaml
-expert: smt
-trace:
-  - {var: {name: x, type: int}}
-  - {var: {name: y, type: int}}
-  - {var: {name: z, type: int}}
-  - {assert: "x + y + z = 100"}
-  - {assert: "x > y"}
-  - {assert: "y > z"}
-  - {assert: "z > 0"}
-  - {query: model}
-```
-
-**Example Question:** "Find positive integers x, y, z where x + y + z = 100 and x > y > z > 0."
-
----
-
-### 4.9 MCTS (Monte Carlo Tree Search)
-
-**Purpose:** Game playing, planning, exploration.
-
-**Solver:** MCTS implementation.
-
-```yaml
-expert: mcts
-trace:
-  - {problem: game_of_24}
-  - {given: {numbers: [3, 8, 8, 1], target: 24}}
-  - {search_config: {iterations: 1000, exploration: 1.4}}
-  - {query: solution}
-```
-
-**Example Question:** "Using 3, 8, 8, and 1 with +, -, ×, ÷, make 24."
-
-**Planning Variant:**
-
-```yaml
-expert: mcts
-trace:
-  - {initial_state: {location: A, inventory: [], fuel: 100}}
-  - {goal: {location: D, has: [key, gem]}}
-  - {action: {name: move, params: {from: A, to: B}, cost: 20}}
-  - {action: {name: move, params: {from: B, to: C}, cost: 15}}
-  - {action: {name: move, params: {from: C, to: D}, cost: 25}}
-  - {action: {name: pickup, params: {item: key, at: B}, cost: 0}}
-  - {action: {name: pickup, params: {item: gem, at: C}, cost: 0}}
-  - {search_config: {iterations: 500}}
-  - {query: plan}
-```
-
----
-
-### 4.10 A* (Pathfinding)
-
-**Purpose:** Shortest path, optimal routing.
-
-**Solver:** NetworkX or custom A*.
-
-```yaml
-expert: astar
-trace:
-  - {graph: weighted_directed}
-  - {node: {id: A, pos: [0, 0]}}
-  - {node: {id: B, pos: [1, 2]}}
-  - {node: {id: C, pos: [3, 1]}}
-  - {node: {id: D, pos: [4, 3]}}
-  - {edge: {from: A, to: B, weight: 4}}
-  - {edge: {from: A, to: C, weight: 7}}
-  - {edge: {from: B, to: C, weight: 2}}
-  - {edge: {from: B, to: D, weight: 5}}
-  - {edge: {from: C, to: D, weight: 3}}
-  - {heuristic: euclidean}
-  - {query: {shortest_path: {from: A, to: D}}}
-```
-
-**Example Question:** "Find the shortest path from A to D in the weighted graph."
-
----
-
-### 4.11 Graph
-
-**Purpose:** Graph algorithms (connectivity, cycles, flow).
-
-**Solver:** NetworkX.
-
-```yaml
-expert: graph
-trace:
-  - {graph: undirected}
-  - {nodes: [A, B, C, D, E]}
-  - {edges: [[A, B], [B, C], [C, D], [D, A], [C, E]]}
-  - {query: {has_cycle: true}}
-```
-
-**Variants:**
-
-```yaml
-# Shortest path (unweighted)
-- {query: {shortest_path: {from: A, to: E}}}
-
-# Connected components
-- {query: connected_components}
-
-# Is bipartite?
-- {query: is_bipartite}
-
-# Maximum flow
-expert: graph
-trace:
-  - {graph: directed}
-  - {edge: {from: S, to: A, capacity: 10}}
-  - {edge: {from: S, to: B, capacity: 8}}
-  - {edge: {from: A, to: T, capacity: 6}}
-  - {edge: {from: B, to: T, capacity: 9}}
-  - {edge: {from: A, to: B, capacity: 5}}
-  - {query: {max_flow: {source: S, sink: T}}}
-```
-
----
-
-### 4.12 SQL
-
-**Purpose:** Database queries.
-
-**Solver:** SQLite or DuckDB.
-
-```yaml
-expert: sql
-trace:
-  - {table: {name: employees, columns: [id, name, department, salary]}}
-  - {table: {name: departments, columns: [id, name, budget]}}
-  - {data: {table: employees, rows: [
-      [1, "Alice", 1, 75000],
-      [2, "Bob", 1, 65000],
-      [3, "Carol", 2, 80000]
-    ]}}
-  - {data: {table: departments, rows: [
-      [1, "Engineering", 500000],
-      [2, "Sales", 300000]
-    ]}}
-  - {select: [employees.name, departments.name, salary]}
-  - {from: employees}
-  - {join: {table: departments, on: "employees.department = departments.id"}}
-  - {where: "salary > 70000"}
-  - {order_by: {column: salary, desc: true}}
-  - {query: result}
-```
-
-**Example Question:** "List employees earning over $70k with their department names, sorted by salary."
-
----
-
-### 4.13 Time
-
-**Purpose:** Timezone queries, duration calculations.
-
-**Solver:** `chuk-mcp-time` or datetime library.
-
-```yaml
-expert: time
-trace:
-  - {get_time: {timezone: "America/New_York", var: ny_time}}
-  - {convert: {from: ny_time, to_tz: "Asia/Tokyo", var: tokyo_time}}
-  - {query: tokyo_time}
-```
-
-**Duration Variant:**
-
-```yaml
-expert: time
-trace:
-  - {init: start_time, value: "09:00"}
-  - {init: meeting_duration, value: "1h30m"}
-  - {init: break_duration, value: "15m"}
-  - {add_duration: {time: start_time, duration: meeting_duration, var: after_meeting}}
-  - {add_duration: {time: after_meeting, duration: break_duration, var: end_time}}
-  - {query: end_time}
-```
-
-**Example Question:** "A meeting starts at 9:00 and lasts 1h30m. After a 15-minute break, what time is it?"
-
----
-
-### 4.14 Physics
-
-**Purpose:** Mechanics, circuits, thermodynamics.
-
-**Solver:** SymPy or physics simulation.
-
-```yaml
-expert: physics
-trace:
-  - {system: projectile}
-  - {given: {v0: 20, angle: 45, g: 9.8}}
-  - {units: SI}
-  - {compute: {formula: "v0 * cos(radians(angle))", var: vx}}
-  - {compute: {formula: "v0 * sin(radians(angle))", var: vy}}
-  - {compute: {formula: "2 * vy / g", var: flight_time}}
-  - {compute: {formula: "vx * flight_time", var: range}}
-  - {query: range}
-```
-
-**Circuit Variant:**
-
-```yaml
-expert: physics
-trace:
-  - {system: circuit}
-  - {component: {type: voltage_source, id: V1, value: 12, unit: V}}
-  - {component: {type: resistor, id: R1, value: 100, unit: ohm}}
-  - {component: {type: resistor, id: R2, value: 200, unit: ohm}}
-  - {topology: {type: series, components: [V1, R1, R2]}}
-  - {query: {current: through_circuit}}
-```
-
----
-
-### 4.15 Bayesian
-
-**Purpose:** Probabilistic reasoning, belief updates.
-
-**Solver:** Conjugate prior calculations or PyMC.
-
-```yaml
-expert: bayesian
-trace:
-  - {prior: {event: disease, prob: 0.01}}
-  - {likelihood: {event: positive_test, given: disease, prob: 0.95}}
-  - {likelihood: {event: positive_test, given: not_disease, prob: 0.05}}
-  - {observe: positive_test}
-  - {query: {posterior: disease}}
-```
-
-**Example Question:** "A disease affects 1% of people. The test is 95% accurate for sick people and 5% false positive. If someone tests positive, what's the probability they have the disease?"
-
----
-
-### 4.16 Code
-
-**Purpose:** Code execution, type checking.
-
-**Solver:** Sandboxed interpreter, LSP.
-
-```yaml
-expert: code
-trace:
-  - {language: python}
-  - {define: |
-      def fibonacci(n):
-          if n <= 1:
-              return n
-          return fibonacci(n-1) + fibonacci(n-2)
-    }
-  - {execute: "fibonacci(10)"}
-  - {query: result}
-```
-
-**Type Checking Variant:**
-
-```yaml
-expert: code
-trace:
-  - {language: python}
-  - {context: |
-      from typing import List
-      
-      def process(items: List[str]) -> int:
-          return len(items)
-    }
-  - {query: {type_of: process, expected: "Callable[[List[str]], int]"}}
-```
-
----
-
-### 4.17 Units
-
-**Purpose:** Unit conversion, dimensional analysis.
-
-**Solver:** Pint library.
-
-```yaml
-expert: units
-trace:
-  - {init: distance, value: 5, unit: miles}
-  - {convert: {from: distance, to_unit: kilometers, var: distance_km}}
-  - {query: distance_km}
-```
-
-**Dimensional Analysis:**
-
-```yaml
-expert: units
-trace:
-  - {init: speed, value: 60, unit: "miles/hour"}
-  - {init: time, value: 2.5, unit: hours}
-  - {compute: {op: mul, args: [speed, time], var: distance}}
-  - {query: {value: distance, unit: kilometers}}
-```
-
----
-
-### 4.18 Prolog (Logic Programming)
-
-**Purpose:** Rule-based inference, knowledge queries.
-
-**Solver:** PySwip or custom inference engine.
-
-```yaml
-expert: prolog
-trace:
-  - {fact: "parent(tom, mary)"}
-  - {fact: "parent(tom, james)"}
-  - {fact: "parent(mary, ann)"}
-  - {fact: "parent(mary, pat)"}
-  - {rule: "grandparent(X, Z) :- parent(X, Y), parent(Y, Z)"}
-  - {rule: "sibling(X, Y) :- parent(Z, X), parent(Z, Y), X \\= Y"}
-  - {query: "grandparent(tom, Who)"}
-```
-
-**Example Question:** "Tom is the parent of Mary and James. Mary is the parent of Ann and Pat. Who are Tom's grandchildren?"
-
----
-
-## 5. Operation Reference
-
-### 5.1 Universal Operations
-
-These operations work across all expert types:
+### 6.1 Universal Operations
 
 | Operation | Syntax | Description |
 |-----------|--------|-------------|
-| `init` | `{init: var, value: n}` | Initialize variable |
-| `given` | `{given: {var1: v1, var2: v2}}` | Bulk initialization |
-| `compute` | `{compute: {op: op, args: [...], var: result}}` | Arithmetic operation |
-| `query` | `{query: var}` | Specify return value |
+| `init` | `{op: init, var: x, value: 10}` | Initialize variable |
+| `init` (composed) | `{op: init, var: x, source: prev.result}` | Initialize from previous sub-trace |
+| `compute` | `{op: compute, compute_op: add, args: [a, b], var: result}` | Arithmetic operation |
+| `query` | `{op: query, var: result}` | Specify return value |
 
-### 5.2 Compute Operations
+### 6.2 Compute Operations
 
-| Op | Args | Result |
-|----|------|--------|
-| `add` | `[a, b, ...]` | Sum of all args |
+| compute_op | Args | Result |
+|------------|------|--------|
+| `add` | `[a, b]` | a + b |
 | `sub` | `[a, b]` | a - b |
-| `mul` | `[a, b, ...]` | Product of all args |
-| `div` | `[a, b]` | a / b |
-| `mod` | `[a, b]` | a % b |
-| `pow` | `[a, b]` | a ^ b |
-| `sqrt` | `[a]` | √a |
-| `abs` | `[a]` | \|a\| |
-| `min` | `[a, b, ...]` | Minimum |
-| `max` | `[a, b, ...]` | Maximum |
+| `mul` | `[a, b]` | a × b |
+| `div` | `[a, b]` | a ÷ b |
 
-### 5.3 Entity Operations
+### 6.3 Entity Operations
 
 | Operation | Syntax | Description |
 |-----------|--------|-------------|
-| `transfer` | `{transfer: {from: e1, to: e2, amount: n}}` | Move quantity |
-| `consume` | `{consume: {entity: e, amount: n}}` | Remove from entity |
-| `add` | `{add: {entity: e, amount: n}}` | Add to entity |
+| `transfer` | `{op: transfer, from: a, to: b, amount: n}` | Move quantity |
+| `consume` | `{op: consume, entity: e, amount: n}` | Remove from entity |
+| `add_entity` | `{op: add_entity, entity: e, amount: n}` | Add to entity |
 
-### 5.4 Percentage Operations
-
-| Operation | Syntax | Description |
-|-----------|--------|-------------|
-| `percent_off` | `{percent_off: {base: v, rate: r, var: result}}` | base × (1 - rate/100) |
-| `percent_increase` | `{percent_increase: {base: v, rate: r, var: result}}` | base × (1 + rate/100) |
-| `percent_of` | `{percent_of: {base: v, rate: r, var: result}}` | base × rate/100 |
-
-### 5.5 Constraint Operations
+### 6.4 Percentage Operations
 
 | Operation | Syntax | Description |
 |-----------|--------|-------------|
-| `task` | `{task: {id: name, duration: n, unit: u}}` | Define task |
-| `variable` | `{variable: {name: n, domain: [...]}}` | Define variable |
-| `constraint` | `{constraint: {type: t, ...}}` | Add constraint |
-| `objective` | `{objective: minimize/maximize}` | Set objective |
-
-### 5.6 Logic Operations
-
-| Operation | Syntax | Description |
-|-----------|--------|-------------|
-| `var` | `{var: {name: n, type: t}}` | Declare variable |
-| `clause` | `{clause: [lit1, lit2, ...]}` | Add SAT clause |
-| `assert` | `{assert: "expression"}` | Add SMT assertion |
-| `fact` | `{fact: "predicate(...)"}` | Add Prolog fact |
-| `rule` | `{rule: "head :- body"}` | Add Prolog rule |
-
-### 5.7 Graph Operations
-
-| Operation | Syntax | Description |
-|-----------|--------|-------------|
-| `graph` | `{graph: directed/undirected}` | Declare graph type |
-| `node` | `{node: {id: n, ...}}` | Add node |
-| `nodes` | `{nodes: [n1, n2, ...]}` | Add multiple nodes |
-| `edge` | `{edge: {from: a, to: b, ...}}` | Add edge |
-| `edges` | `{edges: [[a,b], [c,d], ...]}` | Add multiple edges |
-
-### 5.8 Search Operations
-
-| Operation | Syntax | Description |
-|-----------|--------|-------------|
-| `initial_state` | `{initial_state: {...}}` | Define start state |
-| `goal` | `{goal: {...}}` | Define goal condition |
-| `action` | `{action: {name: n, ...}}` | Define action |
-| `search_config` | `{search_config: {...}}` | Configure search |
-| `heuristic` | `{heuristic: type}` | Set heuristic function |
+| `percent_off` | `{op: percent_off, base: v, rate: r, var: result}` | base × (1 - rate/100) |
+| `percent_increase` | `{op: percent_increase, base: v, rate: r, var: result}` | base × (1 + rate/100) |
+| `percent_of` | `{op: percent_of, base: v, rate: r, var: result}` | base × rate/100 |
 
 ---
 
-## 6. Verification Protocol
+## 7. Verification Protocol
 
-### 6.1 Execution Model
+### 7.1 Execution Model
 
 The verifier maintains a state dictionary and executes operations sequentially:
 
 ```python
-def execute_trace(trace: list[dict]) -> tuple[bool, Any, dict]:
+def execute_trace(trace: list[dict]) -> TraceResult:
     state = {}
-    
+
     for step in trace:
-        # Dispatch to operation handler
-        state = apply_operation(step, state)
-    
-    # Extract query result
-    query_var = get_query_target(trace)
-    answer = state.get(query_var)
-    
-    return True, answer, state
+        op = step["op"]
+        if op == "init":
+            state[step["var"]] = step["value"]
+        elif op == "compute":
+            args = [state[a] if isinstance(a, str) else a for a in step["args"]]
+            state[step["var"]] = compute(step["compute_op"], args)
+        elif op == "query":
+            return TraceResult(success=True, answer=state[step["var"]])
+
+    return TraceResult(success=False, error="No query")
 ```
 
-### 6.2 Reward Function
-
-Graduated rewards provide clear training signal:
+### 7.2 Graduated Reward Function
 
 ```python
-def compute_reward(output: str, example: dict) -> float:
-    result = verify_trace(output, example["answer"])
-    
-    if not result["parsed"]:
+def compute_reward(result: VerificationResult) -> float:
+    if not result.parsed:
         return 0.0   # Can't parse YAML
-    
-    if result["expert"] != example["expert"]:
+
+    if result.expert != expected_expert:
         return 0.3   # Wrong expert classification
-    
-    if not result["trace_valid"]:
+
+    if not result.trace_valid:
         return 0.5   # Invalid trace structure
-    
-    if not result["answer_correct"]:
+
+    if not result.answer_correct:
         return 0.7   # Trace doesn't compute to answer
-    
+
     return 1.0       # Fully correct
 ```
 
-### 6.3 Error Categories
+### 7.3 Error Categories
 
 | Reward | Error Type | What It Means |
 |--------|------------|---------------|
 | 0.0 | Parse failure | Invalid YAML |
 | 0.3 | Wrong expert | Misclassified problem type |
-| 0.5 | Invalid trace | Missing variables, bad operations |
+| 0.5 | Invalid trace | Missing variables, bad operations, init-only query |
 | 0.7 | Wrong answer | Structure correct, wiring wrong |
 | 1.0 | Correct | Everything right |
 
-### 6.4 Verification Result Schema
+### 7.4 Anti-Short-Circuit Constraint
 
-```python
-@dataclass
-class VerificationResult:
-    parsed: bool              # YAML parsed successfully
-    expert: str | None        # Detected expert type
-    trace_valid: bool         # Trace executes without errors
-    trace_error: str | None   # Error message if invalid
-    computed_answer: Any      # Result from executing trace
-    expected_answer: Any      # Ground truth
-    answer_correct: bool      # computed == expected
-    final_state: dict         # State after execution
+The solver enforces that `query` targets must be computed/modified variables:
+
+```yaml
+# REJECTED (reward 0.5): query targets init variable
+- {op: init, var: rate, value: 49}
+- {op: init, var: time, value: 5}
+- {op: query, var: rate}  # ERROR: 'rate' is init-only
+
+# VALID (reward 1.0): query targets compute output
+- {op: init, var: rate, value: 49}
+- {op: init, var: time, value: 5}
+- {op: compute, compute_op: mul, args: [rate, time], var: quantity}
+- {op: query, var: quantity}  # OK: 'quantity' was computed
 ```
 
 ---
 
-## 7. Training Protocol
+## 8. Training Protocol
 
-### 7.1 Data Generation
-
-Generate balanced training data across expert types:
+### 8.1 Data Generation
 
 ```python
-training_data = {
-    "entity_track": 100,
-    "arithmetic": 40,
-    "rate_equation": 40,
-    "comparison": 40,
-    "percentage": 15,
-    "csp": 30,
-    "time": 30,
-    # ... other experts
-}
+from chuk_virtual_expert_arithmetic.generators import TraceGenerator
+gen = TraceGenerator()
+examples = gen.generate_balanced(500, include_composition=True)
 ```
 
-### 7.2 Prompt Format
+**Distribution (with composition):**
+- entity_track: 25% (125 examples)
+- arithmetic: 20% (100 examples)
+- comparison: 20% (100 examples)
+- rate_equation: 10% (50 examples)
+- percentage: 10% (50 examples)
+- composition: 15% (75 examples)
 
-Use the model's native chat template:
+### 8.2 Prompt Format
 
 ```
 <|system|>
-You convert problems to symbolic YAML traces.
-
-Format:
-```yaml
-expert: <type>
-trace:
-  - {step}
-  - {query: variable}
-```
-
-Expert types: entity_track, arithmetic, csp, time, ...
-
-Example:
-Q: Bob has 20 apples. He gives 5 to Carol. How many does Bob have?
-```yaml
-expert: entity_track
-trace:
-  - {init: bob.apples, value: 20}
-  - {consume: {entity: bob.apples, amount: 5}}
-  - {query: bob.apples}
-```</s>
+You are a helpful assistant with access to the following experts: entity_track, arithmetic, rate_equation, comparison, percentage</s>
 <|user|>
 {question}</s>
 <|assistant|>
 ```yaml
+{model generates trace here}
+```</s>
 ```
 
-### 7.3 SFT Phase
+### 8.3 Key Training Patterns
 
-Train format compliance:
+| Pattern | Description |
+|---------|-------------|
+| Structural consistency | All patterns in an expert have same step count |
+| One template per pattern | Maximum repetition signal |
+| Hybrid var naming | Entity-anchored inits + fixed scaffolding |
+| Minimal system prompt | Model learns from examples, not instructions |
+| Consistent YAML formatting | All steps use flow style `{...}` |
 
-- **Epochs:** 1-3 (minimal SFT works)
+### 8.4 SFT Phase
+
+- **Epochs:** 1 (sufficient with 500 examples)
 - **Learning rate:** 2e-5
 - **Batch size:** 4
 - **Unfrozen layers:** 6 + lm_head
-- **Loss mask:** Only on assistant response
+- **max_len:** 1024
 
-### 7.4 RL Phase
-
-Optimize with verified rewards:
+### 8.5 RL Phase
 
 - **Algorithm:** REINFORCE
-- **Iterations:** 5-20
+- **Iterations:** 5-20 (often unnecessary with good SFT)
 - **Learning rate:** 5e-7
 - **Temperature:** 0.7
-- **Baseline:** Exponential moving average (0.9 decay)
 
-### 7.5 Expected Progression
+### 8.6 Expected Results
 
-| Phase | Parse Rate | Expert Accuracy | Answer Accuracy |
-|-------|------------|-----------------|-----------------|
-| Baseline | 0% | 0% | 0% |
-| After SFT | 100% | ~95% | ~90% |
-| After RL | 100% | 100% | 100% |
+| Phase | Parse Rate | Correct |
+|-------|------------|---------|
+| Baseline | 0% | 0% |
+| After SFT | 100% | 100% |
+| After RL | 100% | 100% |
 
 ---
 
-## 8. Implementation Guide
+## 9. GSM-8K Coverage
 
-### 8.1 Directory Structure
+### 9.1 Current Status
 
-```
-rogue1/
-├── format/
-│   └── COT_FORMAT_SPEC.md      # This document
-├── trace/
-│   ├── schema.py               # Trace dataclasses
-│   └── verifier.py             # Trace executor
-├── experts/
-│   ├── arithmetic.py           # Math solver
-│   ├── entity_track.py         # Entity state solver
-│   ├── csp.py                  # Constraint solver
-│   ├── sat.py                  # SAT solver
-│   ├── mcts.py                 # Search solver
-│   ├── graph.py                # Graph algorithms
-│   ├── sql.py                  # SQL executor
-│   ├── time.py                 # Time solver
-│   └── ...
-├── data/
-│   ├── generators/             # Per-expert data generators
-│   └── generate.py             # Main data generator
-├── training/
-│   ├── sft.py                  # Supervised fine-tuning
-│   ├── rl.py                   # RL training
-│   └── train.py                # Main training script
-└── evaluation/
-    ├── evaluate.py             # Benchmark evaluation
-    └── compare.py              # Baseline comparison
-```
+| Coverage | Count | Percentage |
+|----------|-------|------------|
+| Should work | 2/10 | 20% |
+| Partial (need interleaved) | 6/10 | 60% |
+| Not supported | 2/10 | 20% |
 
-### 8.2 Adding a New Expert
+### 9.2 Gaps
 
-1. **Define trace operations** in this spec
-2. **Implement solver** in `experts/<name>.py`
-3. **Add to verifier** dispatch table
-4. **Create data generator** in `data/generators/<name>.py`
-5. **Add training examples** to data generation
-6. **Update system prompt** with new expert type
+| Gap | Impact | Status |
+|-----|--------|--------|
+| Interleaved inits | 50% of problems | ❌ Not implemented |
+| Longer chains (8+ steps) | 30% of problems | 🔶 Partial |
+| 3-expert composition | 10% of problems | ❌ Not implemented |
+| Multi-value wiring | 20% of problems | ❌ Not implemented |
 
-### 8.3 Verifier Implementation Pattern
+### 9.3 Interleaved Init Pattern (Primary Gap)
 
-```python
-def verify_trace(yaml_str: str, expected: Any) -> VerificationResult:
-    # 1. Parse YAML
-    try:
-        data = yaml.safe_load(yaml_str)
-    except:
-        return VerificationResult(parsed=False, ...)
-    
-    # 2. Get expert type
-    expert = data.get("expert")
-    
-    # 3. Dispatch to expert solver
-    solver = get_solver(expert)
-    valid, answer, state = solver.execute(data["trace"])
-    
-    # 4. Check answer
-    correct = check_answer(answer, expected)
-    
-    return VerificationResult(
-        parsed=True,
-        expert=expert,
-        trace_valid=valid,
-        computed_answer=answer,
-        answer_correct=correct,
-        final_state=state
-    )
+**Current grammar:** `init+ → compute+ → query`
+
+**Required grammar:** `(init | compute)+ → query`
+
+40% of GSM-8K problems introduce new values mid-computation:
+
+```yaml
+# James sprints: 3×3=9, introduce 60, 9×60=540
+- {op: init, var: sprints, value: 3}
+- {op: init, var: times, value: 3}
+- {op: compute, compute_op: mul, args: [sprints, times], var: step1}
+- {op: init, var: meters, value: 60}        # ← INTERLEAVED
+- {op: compute, compute_op: mul, args: [step1, meters], var: result}
+- {op: query, var: result}
 ```
 
-### 8.4 Solver Implementation Pattern
+See `GSM8K_GAPS.md` and `GSM8K_PATTERNS.md` for detailed analysis.
 
-```python
-class EntityTrackSolver:
-    def execute(self, trace: list[dict]) -> tuple[bool, Any, dict]:
-        state = {}
-        query_var = None
-        
-        for step in trace:
-            if "init" in step:
-                state[step["init"]] = step["value"]
-            
-            elif "transfer" in step:
-                t = step["transfer"]
-                amount = self.resolve(t["amount"], state)
-                state[t["from"]] -= amount
-                state[t["to"]] = state.get(t["to"], 0) + amount
-            
-            elif "consume" in step:
-                c = step["consume"]
-                amount = self.resolve(c["amount"], state)
-                state[c["entity"]] -= amount
-            
-            elif "compute" in step:
-                c = step["compute"]
-                args = [self.resolve(a, state) for a in c["args"]]
-                result = self.compute_op(c["op"], args)
-                state[c["var"]] = result
-            
-            elif "query" in step:
-                query_var = step["query"]
-        
-        return True, state.get(query_var), state
-    
-    def resolve(self, arg, state):
-        if isinstance(arg, (int, float)):
-            return arg
-        return state[arg]
+---
+
+## 10. Future Expert Types
+
+### 10.1 Planned (Not Yet Implemented)
+
+| Expert | Purpose | Solver |
+|--------|---------|--------|
+| `csp` | Constraint satisfaction | OR-Tools |
+| `sat` | Boolean satisfiability | PySAT/Z3 |
+| `smt` | Satisfiability modulo theories | Z3 |
+| `mcts` | Monte Carlo tree search | Custom |
+| `astar` | Pathfinding | NetworkX |
+| `graph` | Graph algorithms | NetworkX |
+| `sql` | Database queries | SQLite |
+| `time` | Timezone/duration | chuk-mcp-time |
+| `physics` | Mechanics, circuits | SymPy |
+| `bayesian` | Probabilistic reasoning | PyMC |
+| `code` | Code execution | Sandboxed interpreter |
+| `prolog` | Logic programming | PySwip |
+
+### 10.2 Example: CSP (Future)
+
+```yaml
+expert: csp
+trace:
+- {op: task, id: meeting_a, duration: 2, unit: hours}
+- {op: task, id: meeting_b, duration: 1, unit: hours}
+- {op: constraint, type: no_overlap, tasks: [meeting_a, meeting_b]}
+- {op: constraint, type: start_after, task: meeting_a, time: "09:00"}
+- {op: objective, type: minimize_makespan}
+- {op: query, var: schedule}
+```
+
+### 10.3 Example: Time (Future)
+
+```yaml
+expert: time
+trace:
+- {op: get_time, timezone: "America/New_York", var: ny_time}
+- {op: convert, from: ny_time, to_tz: "Asia/Tokyo", var: tokyo_time}
+- {op: query, var: tokyo_time}
 ```
 
 ---
 
-## Appendix A: Complete Example
+## Appendix A: Complete Examples
 
-**Question:** "Janet has 16 eggs. She eats 3 for breakfast and bakes 4 for lunch. She sells the rest for $2 each. How much money does she make?"
+### A.1 Single Expert (Entity Track)
 
-**Trace:**
+**Question:** "Alice has 20 marbles. She gives 8 to Bob, then loses 3. How many does Alice have?"
 
 ```yaml
 expert: entity_track
 trace:
-  - {init: eggs, value: 16}
-  - {consume: {entity: eggs, amount: 3}}
-  - {consume: {entity: eggs, amount: 4}}
-  - {compute: {op: mul, args: [eggs, 2], var: revenue}}
-  - {query: revenue}
+- {op: init, var: alice.marbles, value: 20}
+- {op: transfer, from: alice.marbles, to: bob.marbles, amount: 8}
+- {op: consume, entity: alice.marbles, amount: 3}
+- {op: query, var: alice.marbles}
+```
+
+**Execution:** 20 - 8 - 3 = **9**
+
+### A.2 Composed (Percentage → Arithmetic)
+
+**Question:** "A shirt costs $80. It's 20% off. Plus $10 shipping. What's the total?"
+
+```yaml
+- expert: percentage
+  trace:
+  - {op: init, var: price, value: 80}
+  - {op: init, var: rate, value: 20}
+  - {op: percent_off, base: price, rate: rate, var: result}
+  - {op: query, var: result}
+- expert: arithmetic
+  trace:
+  - {op: init, var: prev, source: prev.result}
+  - {op: init, var: factor, value: 10}
+  - {op: compute, compute_op: add, args: [prev, factor], var: result}
+  - {op: query, var: result}
 ```
 
 **Execution:**
-
-| Step | Operation | State |
-|------|-----------|-------|
-| 1 | init eggs=16 | `{eggs: 16}` |
-| 2 | consume 3 | `{eggs: 13}` |
-| 3 | consume 4 | `{eggs: 9}` |
-| 4 | mul(eggs, 2) | `{eggs: 9, revenue: 18}` |
-| 5 | query revenue | → **18** |
-
-**Answer:** $18
+1. percent_off: 80 × (1 - 0.20) = 64
+2. arithmetic: 64 + 10 = **74**
 
 ---
 
-## Appendix B: Query Types by Expert
+## Appendix B: File Structure
 
-| Expert | Query Syntax | Returns |
-|--------|--------------|---------|
-| arithmetic | `{query: var}` | Numeric value |
-| entity_track | `{query: entity.attr}` | Numeric value |
-| percentage | `{query: var}` | Numeric value |
-| csp | `{query: schedule}` | Assignment dict |
-| sat | `{query: satisfiable}` | Boolean |
-| sat | `{query: model}` | Assignment dict |
-| smt | `{query: model}` | Assignment dict |
-| mcts | `{query: solution}` | Solution path |
-| mcts | `{query: plan}` | Action sequence |
-| astar | `{query: {shortest_path: {...}}}` | Path list |
-| graph | `{query: {has_cycle: true}}` | Boolean |
-| graph | `{query: connected_components}` | List of lists |
-| sql | `{query: result}` | Table (list of dicts) |
-| time | `{query: var}` | Datetime string |
-| physics | `{query: var}` | Numeric with unit |
-| bayesian | `{query: {posterior: event}}` | Probability |
-| code | `{query: result}` | Execution result |
-| code | `{query: {type_of: name}}` | Type signature |
-| prolog | `{query: "predicate(...)"}` | Bindings list |
+```
+experiments/csp_cot_gsm8k/
+├── train_gsm8k_yaml.py       # Training script (SFT + RL)
+├── evaluation/
+│   └── gsm8k_loader.py       # GSM-8K sample/HuggingFace loader
+├── EXPERIMENT.md              # Architecture & design
+├── RESULTS.md                 # Run history & analysis
+├── PATTERNS.md                # Training patterns discovered
+├── GSM8K_GAPS.md              # Gap analysis for GSM-8K
+├── GSM8K_PATTERNS.md          # GSM-8K computation patterns
+└── COT_FORMAT_SPEC.md         # This specification
+```
 
----
-
-## Appendix C: Constraint Types for CSP
-
-| Type | Syntax | Description |
-|------|--------|-------------|
-| `no_overlap` | `{type: no_overlap, tasks: [...]}` | Tasks don't overlap |
-| `before` | `{type: before, first: a, second: b}` | a ends before b starts |
-| `after` | `{type: after, first: a, second: b}` | a starts after b ends |
-| `start_after` | `{type: start_after, task: t, time: "HH:MM"}` | Start time ≥ |
-| `end_before` | `{type: end_before, task: t, time: "HH:MM"}` | End time ≤ |
-| `same_time` | `{type: same_time, tasks: [...]}` | Tasks start together |
-| `sequential` | `{type: sequential, tasks: [...]}` | Tasks in order |
-| `sum_equals` | `{type: sum_equals, vars: [...], value: n}` | Σ vars = n |
-| `equals` | `{type: equals, expr: "..."}` | Equality constraint |
-| `not_equals` | `{type: not_equals, var1: a, var2: b}` | a ≠ b |
-| `less_than` | `{type: less_than, var1: a, var2: b}` | a < b |
-| `all_different` | `{type: all_different, vars: [...]}` | All values distinct |
+**Dependencies:**
+- `chuk_virtual_expert` — TraceSolverExpert, TraceVerifier, CompositionSolver
+- `chuk_virtual_expert_arithmetic` — Expert implementations + generators
+- `chuk_lazarus` — Model loading
 
 ---
 
@@ -1222,4 +758,6 @@ trace:
 
 | Version | Date | Changes |
 |---------|------|---------|
-| 1.0 | 2026-01-22 | Initial specification |
+| 1.0 | 2025-01-22 | Initial specification |
+| 1.1 | 2025-01-24 | Added anti-short-circuit, hybrid naming |
+| 1.2 | 2025-01-25 | Added expert composition, GSM-8K analysis, updated to `op` discriminator format |
